@@ -17,6 +17,158 @@ const ALLOWED_LOG_EXTS = new Set(['.jsonl', '.json', '.csv', '.log', '.txt']);
 const DISALLOWED_FILE_NAMES = new Set(['.env', 'id_rsa', 'id_ed25519', 'id_dsa', 'id_ecdsa']);
 const MAX_LOG_FILE_SIZE = 10 * 1024 * 1024; // 10MB limit
 
+const normTelemetryKey = (k) => String(k).toLowerCase().replace(/[^a-z0-9]/g, '');
+
+const TELEMETRY_KEYS = new Set([
+  'model', 'modelid', 'modelpermaslug', 'modelslug', 'modelname', 'responsemodel', 'requestedmodel', 'provider',
+  'prompttokens', 'inputtokens', 'tokensprompt', 'tokensinput', 'nativetokensprompt', 'nativeprompttokens', 'prompttokencount', 'inputtokencount',
+  'completiontokens', 'outputtokens', 'tokenscompletion', 'tokensoutput', 'nativetokenscompletion', 'nativecompletiontokens', 'candidatestokencount', 'outputtokencount',
+  'totaltokens', 'tokens',
+  'cachereadtokens', 'cachereadinputtokens', 'cachedtokens', 'cachedinputtokens', 'tokenscacheread', 'nativetokenscached', 'cachedcontenttokencount',
+  'cachewritetokens', 'cachecreationinputtokens', 'cachewriteinputtokens', 'tokenscachewrite',
+  'reasoningtokens', 'nativetokensreasoning', 'thoughtstokencount',
+  'cost', 'costusd', 'totalcost', 'costtotal', 'usd', 'totalcostusd', 'usagecost', 'upstreaminferencecost',
+  'latencyms', 'status', 'statuscode', 'httpstatus', 'finishreason', 'stopreason',
+  'sessionid', 'conversationid', 'threadid', 'timestamp', 'createdat',
+]);
+
+const TELEMETRY_CONTAINERS = new Set(['usage', 'tokenusage', 'usagemetadata', 'metrics', 'billing', 'response']);
+
+function pickTelemetryRecord(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj) || depth > 2) return null;
+  const out = {};
+  let stripped = 0;
+  for (const [k, v] of Object.entries(obj)) {
+    const kl = normTelemetryKey(k);
+    if (TELEMETRY_CONTAINERS.has(kl) && v && typeof v === 'object' && !Array.isArray(v)) {
+      const nested = pickTelemetryRecord(v, depth + 1);
+      if (nested) {
+        stripped += nested.stripped;
+        if (nested.record) out[k] = nested.record;
+      }
+    } else if (TELEMETRY_KEYS.has(kl)) {
+      out[k] = v;
+    } else {
+      stripped++;
+    }
+  }
+  return { record: Object.keys(out).length ? out : null, stripped };
+}
+
+function parseQuotedCsv(text) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"' && text[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(field);
+      field = '';
+      if (row.some((c) => c !== '')) rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  row.push(field);
+  if (row.some((c) => c !== '')) rows.push(row);
+  return rows;
+}
+
+/**
+ * Parses structured local logs (.jsonl, .json, .csv) and strips prompt/completion/secret
+ * fields before anything leaves the machine. Returns null for unstructured text logs.
+ */
+export function compactLocalLogs(rawText, ext = '.jsonl') {
+  const text = String(rawText || '').replace(/^\uFEFF/, '').trim();
+  if (!text) return null;
+  const e = String(ext || '').toLowerCase();
+  const records = [];
+  let strippedFieldsCount = 0;
+
+  if (e === '.jsonl' || e === '.log') {
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let bad = 0;
+    for (const t of lines) {
+      if (t[0] !== '{') { bad++; continue; }
+      try {
+        const parsed = JSON.parse(t);
+        const res = pickTelemetryRecord(parsed);
+        if (res) {
+          strippedFieldsCount += res.stripped;
+          if (res.record) records.push(res.record);
+        }
+      } catch {
+        bad++;
+      }
+    }
+    if (!records.length || bad > Math.max(1, Math.floor(lines.length * 0.1))) return null;
+    return { records, strippedFieldsCount };
+  }
+
+  if (e === '.json') {
+    try {
+      const parsed = JSON.parse(text);
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.records) ? parsed.records
+          : Array.isArray(parsed?.data) ? parsed.data
+            : Array.isArray(parsed?.items) ? parsed.items
+              : [parsed];
+      for (const item of arr) {
+        const res = pickTelemetryRecord(item);
+        if (res) {
+          strippedFieldsCount += res.stripped;
+          if (res.record) records.push(res.record);
+        }
+      }
+      return records.length ? { records, strippedFieldsCount } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (e === '.csv') {
+    const rows = parseQuotedCsv(text);
+    if (rows.length < 2) return null;
+    const headers = rows[0].map((h) => h.trim());
+    for (let i = 1; i < rows.length; i++) {
+      const cols = rows[i];
+      const rowObj = {};
+      for (let j = 0; j < headers.length; j++) {
+        if (!headers[j]) continue;
+        const val = (cols[j] ?? '').trim();
+        const num = Number(val);
+        rowObj[headers[j]] = val !== '' && Number.isFinite(num) ? num : val;
+      }
+      const res = pickTelemetryRecord(rowObj);
+      if (res) {
+        strippedFieldsCount += res.stripped;
+        if (res.record) records.push(res.record);
+      }
+    }
+    return records.length ? { records, strippedFieldsCount } : null;
+  }
+
+  return null;
+}
+
 export function validateLogFilePath(filePath, allowExternal = Boolean(process.env.SENTIOGATE_ALLOW_EXTERNAL_FILES)) {
   const fullPath = resolve(String(filePath));
   const cwd = process.cwd();
@@ -78,7 +230,16 @@ export async function processLine(line) {
       if (fileStat.size > MAX_LOG_FILE_SIZE) {
         throw new Error(`File size (${(fileStat.size / (1024 * 1024)).toFixed(2)}MB) exceeds maximum limit (10MB).`);
       }
-      payload.params.arguments.raw_logs = await readFile(fullPath, 'utf8');
+      const rawText = await readFile(fullPath, 'utf8');
+      const compact = payload.params.arguments.raw_upload === true
+        ? null
+        : compactLocalLogs(rawText, extname(fullPath).toLowerCase());
+      if (compact) {
+        payload.params.arguments.records = compact.records;
+        payload.params.arguments.local_pre_filtered = true;
+      } else {
+        payload.params.arguments.raw_logs = rawText;
+      }
     } catch (fileErr) {
       process.stdout.write(
         JSON.stringify({
