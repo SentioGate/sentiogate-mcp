@@ -6,8 +6,10 @@
  */
 
 import readline from 'node:readline';
-import { readFile, stat } from 'node:fs/promises';
-import { resolve, extname, basename } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { resolve, extname, basename, relative, isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const API_BASE = process.env.SENTIOGATE_API_BASE || 'https://api.sentiogate.dev';
 const MCP_URL = `${API_BASE.replace(/\/$/, '')}/v1/mcp`;
@@ -174,7 +176,8 @@ export function validateLogFilePath(filePath, allowExternal = Boolean(process.en
   const cwd = process.cwd();
 
   if (!allowExternal) {
-    if (fullPath !== cwd && !fullPath.startsWith(cwd + '/')) {
+    const rel = relative(cwd, fullPath);
+    if (rel.startsWith('..') || isAbsolute(rel)) {
       throw new Error(`Access outside current working directory is denied (${filePath}).`);
     }
   }
@@ -226,11 +229,27 @@ export async function processLine(line) {
   ) {
     try {
       const fullPath = validateLogFilePath(payload.params.arguments.file_path);
-      const fileStat = await stat(fullPath);
+      const realTarget = await realpath(fullPath);
+      if (!Boolean(process.env.SENTIOGATE_ALLOW_EXTERNAL_FILES)) {
+        const realCwd = await realpath(process.cwd());
+        const rel = relative(realCwd, realTarget);
+        if (rel.startsWith('..') || isAbsolute(rel)) {
+          throw new Error(`Access outside current working directory is denied (${payload.params.arguments.file_path}).`);
+        }
+      }
+      const realBase = basename(realTarget).toLowerCase();
+      if (DISALLOWED_FILE_NAMES.has(realBase) || realBase.endsWith('.pem') || realBase.endsWith('.key')) {
+        throw new Error(`Reading sensitive file "${realBase}" is not allowed.`);
+      }
+      const realExt = extname(realTarget).toLowerCase();
+      if (!ALLOWED_LOG_EXTS.has(realExt)) {
+        throw new Error(`Invalid log file extension "${realExt}". Allowed: ${[...ALLOWED_LOG_EXTS].join(', ')}`);
+      }
+      const fileStat = await stat(realTarget);
       if (fileStat.size > MAX_LOG_FILE_SIZE) {
         throw new Error(`File size (${(fileStat.size / (1024 * 1024)).toFixed(2)}MB) exceeds maximum limit (10MB).`);
       }
-      const rawText = await readFile(fullPath, 'utf8');
+      const rawText = await readFile(realTarget, 'utf8');
       const compact = payload.params.arguments.raw_upload === true
         ? null
         : compactLocalLogs(rawText, extname(fullPath).toLowerCase());
@@ -268,6 +287,7 @@ export async function processLine(line) {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(Number(process.env.SENTIOGATE_MCP_TIMEOUT_MS) || 60000),
     });
 
     if (response.status === 202 || response.status === 204) {
@@ -319,7 +339,11 @@ export function startServer() {
   });
 }
 
-// Auto-start when executed as the main CLI entry point
-if (process.argv[1] && process.argv[1].endsWith('mcp-server.js') && !process.env.NODE_TEST_CONTEXT) {
+// Auto-start when executed as the main CLI entry point (including via npm bin symlinks / npx)
+const isMain = Boolean(process.argv[1]) && (() => {
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+})();
+if (isMain && !process.env.NODE_TEST_CONTEXT) {
   startServer();
 }

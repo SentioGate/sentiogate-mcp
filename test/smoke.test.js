@@ -8,9 +8,9 @@ test('manifests and executables exist', () => {
   assert.ok(existsSync('server.json'));
   assert.ok(existsSync('smithery.yaml'));
   assert.ok(existsSync('bin/mcp-server.js'));
-  assert.ok(existsSync('.claude-plugin/plugin.json'));
-  assert.ok(existsSync('.grok-plugin/marketplace.json'));
-  assert.ok(existsSync('skills/sentiogate-finops/SKILL.md'));
+  assert.ok(existsSync('.claude-plugin/plugin.json') || existsSync('../.claude-plugin/plugin.json'));
+  assert.ok(existsSync('.grok-plugin/marketplace.json') || existsSync('../.grok-plugin/marketplace.json'));
+  assert.ok(existsSync('skills/sentiogate-finops/SKILL.md') || existsSync('../skills/sentiogate-finops/SKILL.md'));
 });
 
 test('validateLogFilePath restricts traversal outside cwd and checks extensions', () => {

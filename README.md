@@ -9,10 +9,11 @@ Expose real-time LLM cost analytics, token-waste auditing, task-based model reco
 ## Features (Exposed MCP Tools)
 
 1. **`sentiogate_audit_waste`** — Scan past completion logs (JSON, JSONL, or CSV) to calculate dollar waste, prompt-cache misses, and potential savings with SentioGate.
-2. **`sentiogate_get_finops_ledger`** — Retrieve live spend, cache savings, and remaining 5-hour Community Pool quota.
+2. **`sentiogate_get_finops_ledger`** — Retrieve live spend, cache savings, and remaining 5-hour Community Pool quota (600 requests per 5 hours).
 3. **`sentiogate_recommend_model`** — Classify prompt difficulty and receive optimal model + provider fallback chain based on empirical benchmarks and live TTFT.
 4. **`sentiogate_guard_check`** — Pre-flight check terminal commands and tool calls against SentioGate Armor safety rules (credential leak, destructive deletions, reverse shells).
 5. **`sentiogate_optimize_payload`** — Simulate prompt compaction and tool-output trimming to preview token savings before model invocation.
+6. **`sentiogate_delegate_prompt`** — Delegate sub-tasks or bulk evaluations through `model: "auto"` (or enqueue async community batch jobs).
 
 ---
 
