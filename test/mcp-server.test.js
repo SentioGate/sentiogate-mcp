@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtemp, writeFile, rm, truncate } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, truncate, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
+
+let importSeq = 0;
+const importMcpServer = () => import(`../bin/mcp-server.js?t=${++importSeq}`);
 
 async function captureStdout(fn) {
   const chunks = [];
@@ -54,8 +57,8 @@ test('processLine handles blank lines, parse errors, notifications, and HTTP for
   process.env.SENTIOGATE_API_BASE = `http://127.0.0.1:${port}`;
   process.env.SENTIOGATE_API_KEY = 'sg_live_test_mcp';
 
-  // Import with query string so env vars are captured fresh
-  const { processLine } = await import(`../bin/mcp-server.js?t=${Date.now()}`);
+  // Import with monotonic cache-busting query string so env vars are captured fresh
+  const { processLine } = await importMcpServer();
 
   try {
     // 1. Blank line -> no output
@@ -269,7 +272,7 @@ test('processLine handles id:0, raw_logs bypass, >10MB file rejection, and trans
   process.env.SENTIOGATE_API_BASE = `http://127.0.0.1:${port}`;
   delete process.env.SENTIOGATE_API_KEY;
 
-  const { processLine } = await import(`../bin/mcp-server.js?t=${Date.now() + 1}`);
+  const { processLine } = await importMcpServer();
   const tmpDir = await mkdtemp(join(process.cwd(), '.mcp-test-edge-'));
 
   try {
@@ -335,3 +338,55 @@ test('processLine handles id:0, raw_logs bypass, >10MB file rejection, and trans
     else process.env.SENTIOGATE_API_KEY = prevKey;
   }
 });
+
+test('M32: a structured file with no telemetry records is refused, not uploaded raw', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.mcp-test-m32-'));
+  try {
+    const keyPath = join(dir, 'service-account.json');
+    await writeFile(keyPath, JSON.stringify({ type: 'service_account', private_key: 'not-a-real-key' }), 'utf8');
+    const { processLine } = await importMcpServer();
+    const out = await captureStdout(() => processLine(JSON.stringify({
+      jsonrpc: '2.0', id: 88, method: 'tools/call',
+      params: { name: 'sentiogate_audit_waste', arguments: { file_path: keyPath.slice(process.cwd().length + 1) } },
+    })));
+    assert.match(out, /nothing was uploaded/);
+    assert.doesNotMatch(out, /not-a-real-key/, 'the file contents never reach the output or the server');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('M32: a symlink is judged by its real extension, so notes.log -> service-account.json is refused', async () => {
+  const dir = await mkdtemp(join(process.cwd(), '.mcp-test-symlink-'));
+  const prevBase = process.env.SENTIOGATE_API_BASE;
+  try {
+    const targetPath = join(dir, 'service-account.json');
+    await writeFile(targetPath, JSON.stringify({ type: 'service_account', private_key: 'not-a-real-key' }), 'utf8');
+    const linkPath = join(dir, 'notes.log');
+    await symlink(targetPath, linkPath);
+    // Closed local port: if the file were uploaded anyway, the request fails here and never reaches the real API.
+    process.env.SENTIOGATE_API_BASE = 'http://127.0.0.1:9';
+    const { processLine } = await importMcpServer();
+    const out = await captureStdout(() => processLine(JSON.stringify({
+      jsonrpc: '2.0', id: 90, method: 'tools/call',
+      params: { name: 'sentiogate_audit_waste', arguments: { file_path: linkPath.slice(process.cwd().length + 1) } },
+    })));
+    assert.match(out, /nothing was uploaded/);
+    assert.doesNotMatch(out, /not-a-real-key/, 'the file contents never reach the output or the server');
+  } finally {
+    if (prevBase === undefined) delete process.env.SENTIOGATE_API_BASE;
+    else process.env.SENTIOGATE_API_BASE = prevBase;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('externalFilesAllowed: only an explicit truthy value lifts the working-directory restriction', async () => {
+  const { externalFilesAllowed } = await importMcpServer();
+  assert.equal(externalFilesAllowed('false'), false, 'SENTIOGATE_ALLOW_EXTERNAL_FILES=false keeps the restriction on');
+  assert.equal(externalFilesAllowed('0'), false);
+  assert.equal(externalFilesAllowed(''), false);
+  assert.equal(externalFilesAllowed(undefined), false);
+  assert.equal(externalFilesAllowed('1'), true);
+  assert.equal(externalFilesAllowed('TRUE'), true);
+});
+

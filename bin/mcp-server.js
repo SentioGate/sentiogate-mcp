@@ -97,6 +97,14 @@ function parseQuotedCsv(text) {
  * Parses structured local logs (.jsonl, .json, .csv) and strips prompt/completion/secret
  * fields before anything leaves the machine. Returns null for unstructured text logs.
  */
+// Only an explicit truthy value lifts the working-directory restriction. "false", "0" or "no" keep it on.
+export function externalFilesAllowed(value = process.env.SENTIOGATE_ALLOW_EXTERNAL_FILES) {
+  return ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase());
+}
+
+// M32: structured log formats never fall back to a raw upload (see the file_path handling in processLine).
+const STRUCTURED_LOG_EXTS = new Set(['.json', '.jsonl', '.csv']);
+
 export function compactLocalLogs(rawText, ext = '.jsonl') {
   const text = String(rawText || '').replace(/^\uFEFF/, '').trim();
   if (!text) return null;
@@ -171,7 +179,7 @@ export function compactLocalLogs(rawText, ext = '.jsonl') {
   return null;
 }
 
-export function validateLogFilePath(filePath, allowExternal = Boolean(process.env.SENTIOGATE_ALLOW_EXTERNAL_FILES)) {
+export function validateLogFilePath(filePath, allowExternal = externalFilesAllowed()) {
   const fullPath = resolve(String(filePath));
   const cwd = process.cwd();
 
@@ -230,7 +238,7 @@ export async function processLine(line) {
     try {
       const fullPath = validateLogFilePath(payload.params.arguments.file_path);
       const realTarget = await realpath(fullPath);
-      if (!Boolean(process.env.SENTIOGATE_ALLOW_EXTERNAL_FILES)) {
+      if (!externalFilesAllowed()) {
         const realCwd = await realpath(process.cwd());
         const rel = relative(realCwd, realTarget);
         if (rel.startsWith('..') || isAbsolute(rel)) {
@@ -252,12 +260,16 @@ export async function processLine(line) {
       const rawText = await readFile(realTarget, 'utf8');
       const compact = payload.params.arguments.raw_upload === true
         ? null
-        : compactLocalLogs(rawText, extname(fullPath).toLowerCase());
+        : compactLocalLogs(rawText, realExt);
       if (compact) {
         payload.params.arguments.records = compact.records;
         payload.params.arguments.local_pre_filtered = true;
-      } else {
+      } else if (payload.params.arguments.raw_upload === true || !STRUCTURED_LOG_EXTS.has(realExt)) {
+        // M32: raw upload only for unstructured text, or when the caller explicitly asks for it.
         payload.params.arguments.raw_logs = rawText;
+      } else {
+        // M32: a structured file (JSON, JSONL, CSV) with no usable telemetry may hold credentials or prompts. It is not sent.
+        throw new Error('No usable telemetry records were found in this file, so nothing was uploaded. Pass raw_upload: true to send the raw file.');
       }
     } catch (fileErr) {
       process.stdout.write(
