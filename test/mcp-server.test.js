@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { existsSync } from 'node:fs';
 import { mkdtemp, writeFile, rm, truncate, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -388,5 +389,94 @@ test('externalFilesAllowed: only an explicit truthy value lifts the working-dire
   assert.equal(externalFilesAllowed(undefined), false);
   assert.equal(externalFilesAllowed('1'), true);
   assert.equal(externalFilesAllowed('TRUE'), true);
+});
+
+test('local zero-signup MCP tools work offline without API key or network calls', async () => {
+  const prevLocal = process.env.SENTIOGATE_LOCAL_ONLY;
+  const prevBase = process.env.SENTIOGATE_API_BASE;
+  const prevKey = process.env.SENTIOGATE_API_KEY;
+  process.env.SENTIOGATE_LOCAL_ONLY = '1';
+  process.env.SENTIOGATE_API_BASE = 'http://127.0.0.1:9';
+  delete process.env.SENTIOGATE_API_KEY;
+
+  try {
+    const { processLine } = await importMcpServer();
+
+    const initRes = JSON.parse(await captureStdout(() => processLine(JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'initialize' }))));
+    assert.equal(initRes.result.serverInfo.name, 'sentiogate-local-mcp');
+
+    const list1 = await captureStdout(() => processLine(JSON.stringify({ jsonrpc: '2.0', id: 102, method: 'tools/list' })));
+    const list2 = await captureStdout(() => processLine(JSON.stringify({ jsonrpc: '2.0', id: 102, method: 'tools/list' })));
+    assert.equal(list1, list2, 'tools/list must be byte-identical across calls');
+    const parsedList = JSON.parse(list1);
+    assert.deepEqual(parsedList.result.tools.map((t) => t.name), ['sentiogate_doctor', 'sentiogate_stats', 'sentiogate_spill_search']);
+
+    const hasRepoHooks = existsSync(new URL('../../hooks/sentiogate-runtime.mjs', import.meta.url));
+    if (!hasRepoHooks) {
+      const standaloneDoc = JSON.parse(await captureStdout(() => processLine(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 103,
+        method: 'tools/call',
+        params: { name: 'sentiogate_doctor', arguments: { agent: 'claude', skip_latency: true } },
+      }))));
+      assert.equal(standaloneDoc.result.isError, true);
+      assert.match(standaloneDoc.result.content[0].text, /SentioGate plugin\/repo checkout/);
+      return;
+    }
+
+    const docRes = JSON.parse(await captureStdout(() => processLine(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 103,
+      method: 'tools/call',
+      params: { name: 'sentiogate_doctor', arguments: { agent: 'claude', skip_latency: true } },
+    }))));
+    assert.equal(docRes.result.isError, false);
+    assert.match(docRes.result.content[0].text, /SentioGate Doctor/);
+
+    const statsRes = JSON.parse(await captureStdout(() => processLine(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 104,
+      method: 'tools/call',
+      params: { name: 'sentiogate_stats', arguments: { cwd: process.cwd() } },
+    }))));
+    assert.match(statsRes.result.content[0].text, /SentioGate Local Stats/);
+
+    // Verify offset: null / "" / false do not coerce to 0 and skip keyword search
+    const tmpCwd = await mkdtemp(join(process.cwd(), '.mcp-test-spill-'));
+    const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = tmpCwd;
+    try {
+      const { getStateDir, projectStatePath } = await import('../../hooks/sentiogate-runtime.mjs');
+      const { indexSpillOutput } = await import('../../hooks/sentiogate-spill-store.mjs');
+      const dbPath = projectStatePath(getStateDir(process.env, { cwd: tmpCwd }), tmpCwd, 'spill.db');
+      const text = `${'filler line alpha\n'.repeat(250)}TARGET_MARKER_UNIQUE_777\n${'filler line beta\n'.repeat(250)}`;
+      const idx = indexSpillOutput({ dbPath, sessionId: 's-mcp', toolName: 'Bash', toolKey: 'bash:test', rawText: text });
+
+      for (const badOffset of [null, '', false]) {
+        const res = JSON.parse(await captureStdout(() => processLine(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 105,
+          method: 'tools/call',
+          params: {
+            name: 'sentiogate_spill_search',
+            arguments: { cwd: tmpCwd, source_id: idx.sourceId, query: 'TARGET_MARKER_UNIQUE_777', offset: badOffset },
+          },
+        }))));
+        assert.match(res.result.content[0].text, /TARGET_MARKER_UNIQUE_777/);
+        assert.doesNotMatch(res.result.content[0].text, /in order, bytes 0-/);
+      }
+    } finally {
+      if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+      await rm(tmpCwd, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevLocal === undefined) delete process.env.SENTIOGATE_LOCAL_ONLY;
+    else process.env.SENTIOGATE_LOCAL_ONLY = prevLocal;
+    if (prevBase === undefined) delete process.env.SENTIOGATE_API_BASE;
+    else process.env.SENTIOGATE_API_BASE = prevBase;
+    if (prevKey === undefined) delete process.env.SENTIOGATE_API_KEY;
+    else process.env.SENTIOGATE_API_KEY = prevKey;
+  }
 });
 

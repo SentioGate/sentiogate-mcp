@@ -6,7 +6,7 @@
  */
 
 import readline from 'node:readline';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, extname, basename, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,160 @@ import { fileURLToPath } from 'node:url';
 const API_BASE = process.env.SENTIOGATE_API_BASE || 'https://api.sentiogate.dev';
 const MCP_URL = `${API_BASE.replace(/\/$/, '')}/v1/mcp`;
 const API_KEY = process.env.SENTIOGATE_API_KEY || '';
+
+export const LOCAL_TOOLS = Object.freeze([
+  {
+    name: 'sentiogate_doctor',
+    description: 'Run read-only local SentioGate diagnostics (runtime, versions, hook latency, double-fire, spill.db integrity, secret scrubbing).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', enum: ['claude', 'codex', 'copilot', 'cursor', 'gemini'], description: 'Target coding agent host.' },
+        cwd: { type: 'string', description: 'Project working directory.' },
+        heal: { type: 'boolean', description: 'Attempt lossless VACUUM INTO heal if local spill.db is corrupt.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sentiogate_stats',
+    description: 'Show local SentioGate context-spill byte/token savings and local FinOps Band totals offline.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: 'Project working directory.' },
+        session_id: { type: 'string', description: 'Optional session ID filter.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sentiogate_spill_search',
+    description: 'Search indexed oversized tool outputs in local spill.db (BM25 + trigram RRF) or read exact byte pages in order.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_id: { type: 'string', description: 'Indexed source handle (e.g., s_abc123).' },
+        query: { type: 'string', description: 'Keywords to search; omit or leave blank for ordered page-in.' },
+        offset: { type: 'number', description: 'Byte offset for exact ordered page-in.' },
+        limit: { type: 'number', description: 'Max hits or byte page limit.' },
+        cwd: { type: 'string', description: 'Project working directory.' },
+        session_id: { type: 'string', description: 'Optional session ID.' },
+      },
+      additionalProperties: false,
+    },
+  },
+]);
+
+const LOCAL_TOOL_NAMES = new Set(LOCAL_TOOLS.map((t) => t.name));
+
+async function loadLocalModules() {
+  const doctorUrl = new URL('../../scripts/sentiogate-doctor.mjs', import.meta.url);
+  const statsUrl = new URL('../../scripts/sentiogate-stats.mjs', import.meta.url);
+  const storeUrl = new URL('../../hooks/sentiogate-spill-store.mjs', import.meta.url);
+  const runtimeUrl = new URL('../../hooks/sentiogate-runtime.mjs', import.meta.url);
+  if (!existsSync(doctorUrl) || !existsSync(statsUrl) || !existsSync(storeUrl) || !existsSync(runtimeUrl)) {
+    return null;
+  }
+  const [doctorMod, statsMod, storeMod, runtimeMod] = await Promise.all([
+    import(doctorUrl.href),
+    import(statsUrl.href),
+    import(storeUrl.href),
+    import(runtimeUrl.href),
+  ]);
+  return { doctorMod, statsMod, storeMod, runtimeMod };
+}
+
+async function handleLocalToolCall(name, args = {}) {
+  const mods = await loadLocalModules();
+  if (!mods) {
+    return {
+      isError: true,
+      content: [{ type: 'text', text: `Local handler for ${name} is only available inside a SentioGate plugin/repo checkout.` }],
+    };
+  }
+  const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : process.cwd();
+  const sessionId = typeof args.session_id === 'string' && args.session_id.trim() ? args.session_id.trim() : null;
+
+  if (name === 'sentiogate_doctor') {
+    const report = mods.doctorMod.runDoctor({
+      agent: typeof args.agent === 'string' ? args.agent : 'claude',
+      cwd,
+      heal: args.heal === true,
+      skipLatency: args.skip_latency === true,
+    });
+    return {
+      isError: !report.ok,
+      content: [{ type: 'text', text: mods.doctorMod.formatDoctorMarkdown(report) }],
+    };
+  }
+
+  if (name === 'sentiogate_stats') {
+    const text = mods.statsMod.formatStatsReport({ cwd, sessionId });
+    return {
+      content: [{ type: 'text', text }],
+    };
+  }
+
+  if (name === 'sentiogate_spill_search') {
+    const stateDir = mods.runtimeMod.getStateDir(process.env, { cwd });
+    const dbPath = mods.runtimeMod.projectStatePath(stateDir, cwd, 'spill.db');
+    const sourceId = typeof args.source_id === 'string' && args.source_id.trim() ? args.source_id.trim() : null;
+    const query = typeof args.query === 'string' ? args.query : '';
+    const hasOffset =
+      args.offset !== undefined
+      && args.offset !== null
+      && args.offset !== ''
+      && typeof args.offset !== 'boolean'
+      && Number.isFinite(Number(args.offset))
+      && Number(args.offset) >= 0;
+
+    if (hasOffset && sourceId && !query.trim()) {
+      const page = mods.storeMod.readSpillPage({
+        dbPath,
+        sourceId,
+        offsetBytes: Number(args.offset),
+        limitBytes: Number(args.limit) || mods.storeMod.DEFAULT_PAGE_BYTES,
+        sessionId,
+      });
+      if (!page.found) {
+        return { isError: true, content: [{ type: 'text', text: `Source ${sourceId} not found in ${dbPath}.` }] };
+      }
+      const header = `Source ${page.sourceId} (${page.toolName}) in order, bytes ${page.offsetBytes}-${page.nextOffsetBytes} of ${page.totalBytes}:`;
+      const footer = !page.done
+        ? `\nMore: sentiogate_spill_search(source_id: "${page.sourceId}", offset: ${page.nextOffsetBytes})`
+        : '';
+      return { content: [{ type: 'text', text: `${header}\n${page.text}${footer}` }] };
+    }
+
+    const res = mods.storeMod.searchSpillOutput({
+      dbPath,
+      sourceId,
+      query,
+      limit: Number(args.limit) || 5,
+      sessionId,
+    });
+    if (res.mode === 'ordered') {
+      if (!res.text) {
+        return { isError: true, content: [{ type: 'text', text: `Source ${sourceId || '(none)'} not found in ${dbPath}.` }] };
+      }
+      const header = `Source ${res.sourceId} in order, bytes ${res.offsetBytes}-${res.nextOffsetBytes} of ${res.totalBytes}:`;
+      const footer = !res.done
+        ? `\nMore: sentiogate_spill_search(source_id: "${res.sourceId}", offset: ${res.nextOffsetBytes})`
+        : '';
+      return { content: [{ type: 'text', text: `${header}\n${res.text}${footer}` }] };
+    }
+    if (!res.hits.length) {
+      const hint = sourceId
+        ? `No keyword hits for "${query}" in ${sourceId}. Call sentiogate_spill_search(source_id: "${sourceId}", offset: 0) to read in order.`
+        : `No keyword hits for "${query}" in local spill.db.`;
+      return { content: [{ type: 'text', text: hint }] };
+    }
+    return { content: [{ type: 'text', text: res.text }] };
+  }
+
+  return { isError: true, content: [{ type: 'text', text: `Unknown local tool: ${name}` }] };
+}
 
 const ALLOWED_LOG_EXTS = new Set(['.jsonl', '.json', '.csv', '.log', '.txt']);
 const DISALLOWED_FILE_NAMES = new Set(['.env', 'id_rsa', 'id_ed25519', 'id_dsa', 'id_ecdsa']);
@@ -223,6 +377,35 @@ export async function processLine(line) {
 
   // Notifications (no id) require no stdout response
   if (payload && !Array.isArray(payload) && payload.id === undefined) {
+    return;
+  }
+
+  if (process.env.SENTIOGATE_LOCAL_ONLY === '1') {
+    if (payload?.method === 'initialize') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: payload.id,
+        result: {
+          protocolVersion: '2025-11-25',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'sentiogate-local-mcp', version: '1.0.8' },
+        },
+      }) + '\n');
+      return;
+    }
+    if (payload?.method === 'tools/list') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: payload.id,
+        result: { tools: LOCAL_TOOLS },
+      }) + '\n');
+      return;
+    }
+  }
+
+  if (payload?.method === 'tools/call' && LOCAL_TOOL_NAMES.has(payload?.params?.name)) {
+    const result = await handleLocalToolCall(payload.params.name, payload.params.arguments || {});
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: payload.id, result }) + '\n');
     return;
   }
 
